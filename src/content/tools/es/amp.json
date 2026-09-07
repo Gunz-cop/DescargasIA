@@ -9,7 +9,7 @@
   ],
   "limitations": [
     "No hay aplicación nativa para Windows: el soporte oficial es mediante WSL o una terminal compatible, no un instalador de escritorio.",
-    "Las apps de macOS e iOS están en beta pública (TestFlight en iOS) y requieren macOS 26 o iOS/iPadOS 26 o posterior.",
+    "Las apps de macOS e iOS están en beta pública (TestFlight en iOS) y requieren macOS 26 o iOS/iPadOS 26 o posterior, según la documentación oficial de Amp para macOS e iOS.",
     "El modelo de precios es de suscripción mensual desde 20 USD o facturación por uso; no se confirma un plan gratuito.",
     "Requiere cuenta para usar cualquier canal y para gestionar orbs, agentes y facturación."
   ],
