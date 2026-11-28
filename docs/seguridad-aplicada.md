@@ -98,6 +98,17 @@ Ordenados por valor frente a esfuerzo. Al resolver uno, se mueve a la tabla que 
 6. Una prueba que vigile las cabeceras de seguridad (`tests/security-headers.test.mjs` existe: revisar qué cubre).
 7. Si el dominio llegara a enviar correo: SPF, DKIM y DMARC. Hoy no los necesita; un dominio sin correo suele publicar `v=spf1 -all` y `DMARC p=reject` para evitar suplantación.
 
+## XML y XXE (revisado 2026-11-28)
+
+**Conclusión: no hay superficie de XXE.** Los endpoints (`/api/hw/*`, `/mcp`, `/a2a`, `/api/csp-report`) reciben JSON; `/api/csp-report` acepta el JSON de los navegadores y lo sanea antes de guardar. No hay parsers de XML en el código ni en las dependencias.
+
+| Dónde | Qué hace | Riesgo |
+| --- | --- | --- |
+| `@resvg/resvg-js` | Renderiza imágenes OG propias en el build | Ninguno |
+| `sitemap-index.xml` | Lo genera la integración de Astro | Ninguno |
+
+**Cloudflare:** no hay un ajuste gratuito que configure parsers de XML. XXE se evita en el parser. En este repo no hace falta una regla de zona, porque ningún endpoint acepta XML.
+
 ## Sin verificar
 
 No se comprobó en esta revisión; no se debe dar por aplicado ni por ausente:
@@ -115,3 +126,4 @@ No se comprobó en esta revisión; no se debe dar por aplicado ni por ausente:
 | Fecha | Cambio |
 | --- | --- |
 | 2026-11-28 | Primera versión. SSL a strict, TLS mínimo 1.2 y HTTPS forzado en la zona. |
+| 2026-11-28 | Añadida la revisión de XML y XXE. |
