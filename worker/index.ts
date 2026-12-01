@@ -27,7 +27,8 @@ import {
   explainVerdict,
   normalizeGpuKey
 } from './ai.ts';
-import { checkRateLimit, TOO_MANY_REQUESTS } from './ratelimit.ts';
+import { checkRateLimit, TOO_MANY_REQUESTS, SERVICE_UNAVAILABLE } from './ratelimit.ts';
+import { HwError, errorCode, validateExplainInput, explainCacheKey } from './hw-input.ts';
 import { validateRequest, withSecurityHeaders } from './security.ts';
 import { tryAgentRoutes, variesByAccept } from './agents/index.ts';
 import { handleCspReport } from './csp-report.ts';
@@ -55,23 +56,26 @@ function logMetric(name: string, fields: Record<string, number> = {}): void {
 
 const MAX_BODY_BYTES = 4 * 1024;
 
-/** Hash estable y barato para la clave de caché de `explain` (specs+veredicto+idioma). */
-function hashKey(input: string): string {
-  let h = 5381;
-  for (let i = 0; i < input.length; i++) {
-    h = ((h << 5) + h + input.charCodeAt(i)) >>> 0;
-  }
-  return h.toString(36);
-}
-
-/** Lanza un error con `reason` legible si la petición no sirve. */
-async function readJson(request: Request, maxBytes: number): Promise<unknown> {
+/**
+ * Lee el cuerpo como objeto JSON. Solo lanza `HwError` con un código de la lista
+ * cerrada: el mensaje de `JSON.parse` u otro error interno nunca sale.
+ */
+async function readJson(request: Request, maxBytes: number): Promise<Record<string, unknown>> {
   const length = Number(request.headers.get('content-length') ?? 0);
-  if (length > maxBytes) throw new Error('payload_too_large');
+  if (length > maxBytes) throw new HwError('payload_too_large');
   const text = await request.text();
-  if (text.length > maxBytes) throw new Error('payload_too_large');
-  if (!text) throw new Error('empty_body');
-  return JSON.parse(text);
+  if (text.length > maxBytes) throw new HwError('payload_too_large');
+  if (!text) throw new HwError('empty_body');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new HwError('invalid_json');
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new HwError('invalid_body');
+  }
+  return parsed as Record<string, unknown>;
 }
 
 function json(data: unknown, status = 200): Response {
@@ -125,26 +129,15 @@ async function recordUnmatchedGpu(cache: Env['HW_CACHE'], name: string): Promise
 }
 
 async function handleExplain(env: Env, request: Request): Promise<Response> {
-  const body = (await readJson(request, 4 * 1024)) as {
-    verdict?: unknown;
-    specs?: unknown;
-    lang?: unknown;
-  };
-  const verdict = typeof body.verdict === 'string' ? body.verdict : '';
-  const specs = body.specs;
-  const lang = typeof body.lang === 'string' ? body.lang : 'es';
-  if (!verdict || !specs || typeof specs !== 'object') return fail('missing_fields');
+  const body = await readJson(request, 4 * 1024);
+  // Entrada validada y normalizada: solo claves y tipos esperados, valores
+  // acotados. Lo que no cumple no llega ni al prompt ni a la clave de caché.
+  const input = validateExplainInput(body);
+  if (!input) return fail('invalid_input');
 
-  // `specs` viene de la red: `os` es parte del contrato de SystemSpecs y no se
-  // puede dar por supuesto. Un cuerpo sin `os` llegaba a explainVerdict como
-  // SystemSpecs incompleto.
-  const rawOs = (specs as { os?: unknown }).os;
-  const os: SystemSpecs['os'] =
-    rawOs === 'windows' || rawOs === 'macos' || rawOs === 'linux' ? rawOs : 'unknown';
-
-  // Caché KV 7 días: la misma consulta (specs+veredicto+idioma) no vuelve a
-  // golpear a Workers AI. Clave = hash del payload, sin el texto libre.
-  const cacheKey = 'explain:' + hashKey(JSON.stringify({ verdict, specs: { ...(specs as object), os }, lang }));
+  // Caché KV 7 días: la misma consulta no vuelve a golpear a Workers AI.
+  // Clave = SHA-256 del JSON canónico (orden de claves fijado por el código).
+  const cacheKey = await explainCacheKey(input);
   try {
     const cached = (await env.HW_CACHE.get(cacheKey, 'json')) as { sentences?: string[]; tips?: string[] } | null;
     if (cached && Array.isArray(cached.sentences) && Array.isArray(cached.tips)) {
@@ -155,11 +148,7 @@ async function handleExplain(env: Env, request: Request): Promise<Response> {
     // Caché best-effort.
   }
 
-  const result = await explainVerdict(env.AI, {
-    verdict,
-    specs: { ...(specs as Omit<SystemSpecs, 'os'>), os },
-    lang
-  });
+  const result = await explainVerdict(env.AI, input);
 
   try {
     await env.HW_CACHE.put(cacheKey, JSON.stringify(result), { expirationTtl: 7 * 24 * 3600 });
@@ -201,10 +190,14 @@ export default {
         return withSecurityHeaders(json({ ok: false, reason: validation.reason }, validation.status));
       }
 
-      const limit = await checkRateLimit(env.HW_CACHE, request);
+      // Límite nativo de Cloudflare. Falla cerrado: si el limitador no responde,
+      // 503 genérico y NO se llama a Workers AI (la app sigue en local).
+      const limit = await checkRateLimit(env.HW_LIMITER, request);
       if (limit.limited) {
-        logMetric('hw_rate_limited');
-        const response = json({ ok: false, reason: 'rate_limited' }, TOO_MANY_REQUESTS);
+        logMetric(limit.unavailable ? 'hw_limiter_unavailable' : 'hw_rate_limited');
+        const response = limit.unavailable
+          ? json({ ok: false, reason: 'unavailable' }, SERVICE_UNAVAILABLE)
+          : json({ ok: false, reason: 'rate_limited' }, TOO_MANY_REQUESTS);
         response.headers.set('retry-after', String(limit.retryAfter));
         return withSecurityHeaders(response);
       }
@@ -215,8 +208,8 @@ export default {
         if (url.pathname === '/api/hw/explain') return withSecurityHeaders(await handleExplain(env, request));
         return withSecurityHeaders(new Response('Not Found', { status: 404 }));
       } catch (err) {
-        const reason = err instanceof Error ? err.message : 'unknown_error';
-        return withSecurityHeaders(fail(reason));
+        // Código de una lista cerrada; nunca `err.message` ni texto del usuario.
+        return withSecurityHeaders(fail(errorCode(err)));
       }
     }
 
