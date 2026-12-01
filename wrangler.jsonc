@@ -58,6 +58,19 @@
     }
   ],
 
+  // Limite de peticiones por IP de /api/hw/* (limite nativo, atomico).
+  // 3 peticiones por 60 s por IP hasheada: equivale al ritmo sostenido de las
+  // 30 por 10 min anteriores (los periodos validos son 10 o 60 s). Ver
+  // worker/ratelimit.ts y docs/seguridad-aplicada.md. namespace_id es un entero
+  // propio de la cuenta: no reutilizar en otros Workers/repos.
+  "ratelimits": [
+    {
+      "name": "HW_LIMITER",
+      "namespace_id": "720417",
+      "simple": { "limit": 3, "period": 60 }
+    }
+  ],
+
   "observability": {
     "enabled": true
   }
