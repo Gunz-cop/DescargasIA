@@ -10,5 +10,5 @@
   // workerd que pisan a los del DOM y rompen el codigo de cliente de `src/`.
   // Ese fichero y `worker/` se comprueban alli, con `lib` sin DOM. CI corre los
   // dos proyectos.
-  "exclude": ["dist", "worker", "worker-configuration.d.ts"]
+  "exclude": ["dist", "worker", "worker-configuration.d.ts", "tests/hw-worker.test.ts"]
 }

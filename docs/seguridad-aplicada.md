@@ -61,7 +61,8 @@ Comprobado con `curl -I` el 2026-11-28 en la página principal: aparecen HSTS, `
 
 | Endpoint | Control |
 | --- | --- |
-| `/api/hw/*` (modelos de IA que se pueden correr) | Cuerpo máximo de 4 KB (413); JSON obligatorio; 30 peticiones por IP cada 10 minutos sobre KV (429 con `Retry-After`); la IP se guarda como hash SHA-256 con sal fija, nunca en claro; no se registra el texto libre del usuario |
+| `/api/hw/*` (modelos de IA que se pueden correr) | **Pendiente de auditoría, sin desplegar** (rama `seguridad/descargasia-worker`). Cuerpo máximo de 4 KB (413); JSON obligatorio; límite NATIVO de Cloudflare (binding `ratelimits` `HW_LIMITER`, atómico): 3 peticiones por IP cada 60 s (429 con `Retry-After: 60`); clave = SHA-256(IP + sal fija), nunca la IP en claro; **falla cerrado**: si el limitador falla o no está enlazado, 503 `{ok:false,reason:"unavailable"}` y no se llama a Workers AI (la app sigue en local); no se registra el texto libre del usuario. Errores de procesamiento con status 200 y `{ok:false,reason}` de una lista cerrada (`payload_too_large`, `empty_body`, `invalid_json`, `invalid_body`, `invalid_input`, `unknown_error`), nunca `err.message`. `explain`: `verdict` ≤ 64 caracteres, `lang` en es/sv/it/en, `specs` reducido a claves y tipos esperados con valores acotados; clave de caché KV (7 días) = SHA-256 del JSON canónico |
+| Equivalencia del límite | Antes: 30 peticiones / 10 min sobre KV (leer-modificar-escribir, no atómico). Ahora: 3 / 60 s nativo. Los periodos nativos solo son 10 o 60 s, así que se conserva el ritmo sostenido (3 por minuto), sin ser más permisivo. Contrapartida: ventana fija (en el cruce entre dos ventanas pueden pasar hasta 6 seguidas) y una consulta completa de la app son hasta 3 peticiones (parse, gpu-lookup, explain), de modo que más de una consulta por minuto degrada a modo local. Subir el valor es decisión del dueño frente al coste de Workers AI |
 | `/api/csp-report` | Cuerpo máximo de 16 KB; 30 reportes por IP por minuto; texto saneado (caracteres de control, longitud y listas de directivas); guarda solo ruta, directiva, origen bloqueado y familia del navegador, con retención de 30 días. Respondió 400 a un POST vacío |
 | `/mcp`, `/a2a` | Solo lectura del catálogo público; `GET` responde 405 |
 | `/auth.md` | Declara que no hay autenticación: todo es público, anónimo y de solo lectura |
@@ -94,7 +95,8 @@ Ordenados por valor frente a esfuerzo. Al resolver uno, se mueve a la tabla que 
 2. **Cerrar el blocker #88:** terminada la observación de 30 días, revisar los reportes de `/api/csp-report` y decidir si la CSP pasa a modo que bloquea. Sigue siendo decisión del dueño.
 3. Valorar la ampliación de HSTS de 6 meses a 12 y, aparte, `preload`. Es difícil de revertir.
 4. Añadir Dependabot y un paso de revisión de dependencias al CI.
-5. Reglas personalizadas en la zona (límite de peticiones adicional sobre `/api/*`). Hoy no hay ninguna; el límite actual vive en KV, es de mejor esfuerzo y se salta si falla.
+5. Reglas personalizadas en la zona (límite de peticiones adicional sobre `/api/*`). Hoy no hay ninguna. El límite de `/api/hw/*` pasó a ser el nativo de Workers (pendiente de auditoría, sin desplegar); falta decidir si además se quiere una regla de zona.
+8. **Contrato `explain` cliente ↔ Worker:** `src/components/hardware/app.ts` envía `verdict` como array de estimaciones (y `specs` completos), mientras el Worker espera una cadena corta. Con el código actual `explain` responde `invalid_input` o 413 y la explicación con IA no se muestra. Es anterior a este cambio y no se tocó (alcance: solo Worker). Decidir qué contrato es el correcto y alinearlos.
 6. Una prueba que vigile las cabeceras de seguridad (`tests/security-headers.test.mjs` existe: revisar qué cubre).
 7. Si el dominio llegara a enviar correo: SPF, DKIM y DMARC. Hoy no los necesita; un dominio sin correo suele publicar `v=spf1 -all` y `DMARC p=reject` para evitar suplantación.
 
@@ -122,6 +124,8 @@ No se comprobó en esta revisión; no se debe dar por aplicado ni por ausente:
 - Aplicaciones y políticas de Cloudflare Access (el token no mostró ese permiso).
 - Reglas del WAF a nivel de cuenta y ajustes de Bot Fight Mode.
 - Revisión línea por línea de `worker/agents/` (MCP y A2A) y de `worker/index.ts`: validación de entradas y manejo de errores.
+- Comportamiento real del límite nativo (`HW_LIMITER`): que cuenta por clave, que devuelve `success:false` al tercer intento en 60 s, que el `namespace_id` no choca con otro Worker de la cuenta y que `wrangler dev` lo simula igual. Solo se comprueba en producción tras desplegar; las pruebas del repo usan un limitador simulado.
+- Que el fallo cerrado (503) se comporta como se espera si el binding falla en producción.
 - Qué hacen los scripts de la red publicitaria una vez cargados (no están en el repo).
 - Qué cubre exactamente `tests/security-headers.test.mjs`.
 - Protección de la rama `main` y accesos al repositorio en GitHub.
@@ -133,3 +137,4 @@ No se comprobó en esta revisión; no se debe dar por aplicado ni por ausente:
 | --- | --- |
 | 2026-11-28 | Primera versión. SSL a strict, TLS mínimo 1.2 y HTTPS forzado en la zona. |
 | 2026-11-28 | Añadida la revisión de XML y XXE. |
+| 2026-12-01 | `/api/hw/*`: límite nativo de Cloudflare (3/60 s, falla cerrado) en lugar de KV; clave de caché de `explain` SHA-256 con validación de entrada; errores genéricos de lista cerrada. **Pendiente de auditoría, sin desplegar** (rama `seguridad/descargasia-worker`). |
