@@ -159,6 +159,10 @@ async function handleExplain(env: Env, request: Request): Promise<Response> {
   return json({ ok: true, ...result });
 }
 
+// Clase del Durable Object del limitador sostenido: wrangler la busca en el
+// módulo principal (migración en wrangler.jsonc).
+export { HwRateLimiter } from './ratelimit.ts';
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -190,11 +194,14 @@ export default {
         return withSecurityHeaders(json({ ok: false, reason: validation.reason }, validation.status));
       }
 
-      // Límite nativo de Cloudflare. Falla cerrado: si el limitador no responde,
-      // 503 genérico y NO se llama a Workers AI (la app sigue en local).
-      const limit = await checkRateLimit(env.HW_LIMITER, request);
+      // Dos capas (ver worker/ratelimit.ts): freno nativo de ráfagas y tope
+      // sostenido exacto en un Durable Object. Falla cerrado: si cualquiera no
+      // responde, 503 genérico y NO se llama a Workers AI (la app sigue en local).
+      const limit = await checkRateLimit({ native: env.HW_LIMITER, sustained: env.HW_RATE_LIMITER }, request);
       if (limit.limited) {
-        logMetric(limit.unavailable ? 'hw_limiter_unavailable' : 'hw_rate_limited');
+        // Métrica agregada: cuántas peticiones frena cada capa. Sin IP ni texto.
+        if (limit.unavailable) logMetric('hw_limiter_unavailable');
+        else logMetric('hw_rate_limited', { [limit.layer ?? 'unknown']: 1, retry_after: limit.retryAfter });
         const response = limit.unavailable
           ? json({ ok: false, reason: 'unavailable' }, SERVICE_UNAVAILABLE)
           : json({ ok: false, reason: 'rate_limited' }, TOO_MANY_REQUESTS);

@@ -3,7 +3,19 @@
 // entra en el de worker/ (que no trae los tipos de node:test).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { checkRateLimit, RATE_LIMIT_PERIOD_SECONDS, clientKey } from '../worker/ratelimit.ts';
+import {
+  checkRateLimit,
+  clientKey,
+  evaluateWindow,
+  HwRateLimiter,
+  NATIVE_PERIOD_SECONDS,
+  BURST_MAX,
+  BURST_WINDOW_MS,
+  SUSTAINED_MAX,
+  SUSTAINED_WINDOW_MS,
+  type RateLimiterLike,
+  type SustainedNamespaceLike
+} from '../worker/ratelimit.ts';
 import {
   explainCacheKey,
   validateExplainInput,
@@ -31,10 +43,45 @@ function req(path: string, body: string, headers: Record<string, string> = {}): 
   });
 }
 
-function makeEnv(limiter: unknown, aiCalls: { n: number }) {
+/** Doble del namespace del DO: un HwRateLimiter real por clave, con storage en memoria. */
+function fakeNamespace(clock: { now: number }, opts: { fail?: boolean } = {}) {
+  const objects = new Map<string, HwRateLimiter>();
+  const stores = new Map<string, Map<string, unknown>>();
+  const alarms = new Map<string, number>();
+  const ns = {
+    stores,
+    alarms,
+    idFromName: (name: string) => name,
+    get: (id: string) => ({
+      fetch: async (request: Request) => {
+        if (opts.fail) throw new Error('do caído secreto');
+        let obj = objects.get(id);
+        if (!obj) {
+          const store = new Map<string, unknown>();
+          stores.set(id, store);
+          obj = new HwRateLimiter({
+            storage: {
+              get: async (k: string) => store.get(k),
+              put: async (k: string, v: unknown) => void store.set(k, v),
+              deleteAll: async () => store.clear(),
+              setAlarm: async (t: number) => void alarms.set(id, t)
+            }
+          });
+          objects.set(id, obj);
+        }
+        return obj.fetch(request, clock.now);
+      }
+    })
+  };
+  return ns as unknown as SustainedNamespaceLike & { stores: typeof stores; alarms: typeof alarms };
+}
+
+function makeEnv(limiter: unknown, aiCalls: { n: number }, sustained?: unknown) {
   return {
     AI_ENABLED: 'true',
     HW_LIMITER: limiter,
+    // Por defecto un tope sostenido que siempre deja pasar: estas pruebas no lo ejercen.
+    HW_RATE_LIMITER: sustained ?? fakeNamespace({ now: 0 }),
     HW_CACHE: { get: async () => null, put: async () => {} },
     AI: {
       run: async () => {
@@ -48,22 +95,32 @@ function makeEnv(limiter: unknown, aiCalls: { n: number }) {
 
 const okLimiter = { limit: async () => ({ success: true }) };
 
-// --- Límite ---------------------------------------------------------------
+function limiters(clock: { now: number }, native: RateLimiterLike = okLimiter) {
+  return { native, sustained: fakeNamespace(clock) };
+}
+
+// --- Límite: capa nativa ----------------------------------------------------
 
 test('límite: dentro del límite deja pasar y la clave es hash, no la IP', async () => {
   const keys: string[] = [];
-  const limiter = { limit: async ({ key }: { key: string }) => (keys.push(key), { success: true }) };
-  const r = await checkRateLimit(limiter, req('/api/hw/parse', '{}'));
-  assert.deepEqual(r, { limited: false, unavailable: false, retryAfter: 0 });
+  const native = { limit: async ({ key }: { key: string }) => (keys.push(key), { success: true }) };
+  const r = await checkRateLimit(limiters({ now: 1_000_000 }, native), req('/api/hw/parse', '{}'));
+  assert.deepEqual(r, { limited: false, unavailable: false, retryAfter: 0, layer: null });
   assert.match(keys[0], /^rl:[0-9a-f]{64}$/);
   assert.ok(!keys[0].includes('203.0.113.7'));
 });
 
-test('límite: fuera del límite → limited con Retry-After', async () => {
-  const r = await checkRateLimit({ limit: async () => ({ success: false }) }, req('/api/hw/parse', '{}'));
+test('límite: la capa nativa rechaza → limited con Retry-After y sin tocar el DO', async () => {
+  const sustained = fakeNamespace({ now: 0 });
+  const r = await checkRateLimit(
+    { native: { limit: async () => ({ success: false }) }, sustained },
+    req('/api/hw/parse', '{}')
+  );
   assert.equal(r.limited, true);
   assert.equal(r.unavailable, false);
-  assert.equal(r.retryAfter, RATE_LIMIT_PERIOD_SECONDS);
+  assert.equal(r.layer, 'native');
+  assert.equal(r.retryAfter, NATIVE_PERIOD_SECONDS);
+  assert.equal(sustained.stores.size, 0);
 });
 
 test('límite: IPs distintas → claves distintas; misma IP → misma clave', async () => {
@@ -74,22 +131,174 @@ test('límite: IPs distintas → claves distintas; misma IP → misma clave', as
   assert.equal(a, a2);
 });
 
-test('límite: fallo cerrado si el limitador lanza o no está enlazado', async () => {
-  const boom = await checkRateLimit({ limit: async () => { throw new Error('x'); } }, req('/x', '{}'));
-  assert.equal(boom.limited, true);
-  assert.equal(boom.unavailable, true);
-  const missing = await checkRateLimit(undefined, req('/x', '{}'));
-  assert.equal(missing.unavailable, true);
+// --- Límite: ventana deslizante exacta --------------------------------------
+
+test('ventana: la ráfaga máxima es 6 por minuto y la 7.ª se rechaza con Retry-After exacto', () => {
+  let hits: number[] = [];
+  const t0 = 10_000_000;
+  for (let i = 0; i < BURST_MAX; i++) {
+    const d = evaluateWindow(hits, t0 + i * 1000);
+    assert.equal(d.limited, false, 'petición ' + i);
+    hits = d.hits;
+  }
+  const d = evaluateWindow(hits, t0 + 6000);
+  assert.equal(d.limited, true);
+  assert.equal(d.reason, 'burst');
+  // La primera marca (t0) caduca en t0 + 60 s; faltan 54 s.
+  assert.equal(d.retryAfter, 54);
+  assert.equal(d.hits.length, BURST_MAX, 'una rechazada no se anota');
 });
 
-test('worker: 429 con Retry-After y sin llamar a la IA al superar el límite', async () => {
+test('ventana: se desliza (sin saltos de ventana fija) y vuelve a dejar pasar', () => {
+  let hits: number[] = [];
+  const t0 = 10_000_000;
+  // 6 peticiones en el segundo 50 del minuto.
+  for (let i = 0; i < 6; i++) hits = evaluateWindow(hits, t0 + 50_000 + i).hits;
+  // Al segundo 61 (cruce de "ventana fija") sigue limitada: las 6 siguen dentro de los últimos 60 s.
+  assert.equal(evaluateWindow(hits, t0 + 61_000).limited, true);
+  // La 1.ª marca caduca a los 60 s exactos: un instante antes sigue limitada, en el instante ya cabe una.
+  assert.equal(evaluateWindow(hits, t0 + 50_000 + 59_999).limited, true);
+  assert.equal(evaluateWindow(hits, t0 + 50_000 + 60_000).limited, false);
+});
+
+test('ventana: tope sostenido de 30 por 10 min aunque la ráfaga nunca se supere', () => {
+  let hits: number[] = [];
+  const t0 = 20_000_000;
+  let passed = 0;
+  // Una petición cada 15 s (4 por minuto: nunca llega a 6/min) durante 10 min = 40 intentos.
+  for (let i = 0; i < 40; i++) {
+    const d = evaluateWindow(hits, t0 + i * 15_000);
+    if (!d.limited) passed++;
+    else assert.equal(d.reason, 'sustained');
+    hits = d.hits;
+  }
+  assert.equal(passed, SUSTAINED_MAX);
+  // La más antigua (t0) caduca a t0 + 600 s: un instante antes sigue limitada (espera 1 s)…
+  const blocked = evaluateWindow(hits, t0 + SUSTAINED_WINDOW_MS - 1);
+  assert.equal(blocked.limited, true);
+  assert.equal(blocked.reason, 'sustained');
+  assert.equal(blocked.retryAfter, 1);
+  // …y en ese instante vuelve a caber una.
+  assert.equal(evaluateWindow(hits, t0 + SUSTAINED_WINDOW_MS).limited, false);
+});
+
+test('límite: el DO cuenta por clave y las IPs distintas no interfieren', async () => {
+  const clock = { now: 5_000_000 };
+  const l = limiters(clock);
+  const results: boolean[] = [];
+  for (let i = 0; i < 8; i++) {
+    results.push((await checkRateLimit(l, req('/x', '{}', { 'cf-connecting-ip': '1.1.1.1' }))).limited);
+  }
+  assert.deepEqual(results, [false, false, false, false, false, false, true, true]);
+  // Otra IP, mismo instante: no se ve afectada por la primera.
+  const other = await checkRateLimit(l, req('/x', '{}', { 'cf-connecting-ip': '2.2.2.2' }));
+  assert.equal(other.limited, false);
+  assert.equal(l.sustained.stores.size, 2);
+  // Pasado un minuto la primera IP vuelve a pasar.
+  clock.now += BURST_WINDOW_MS + 1;
+  assert.equal((await checkRateLimit(l, req('/x', '{}', { 'cf-connecting-ip': '1.1.1.1' }))).limited, false);
+});
+
+test('límite: el rechazo del DO informa de la capa y del Retry-After', async () => {
+  const clock = { now: 5_000_000 };
+  const l = limiters(clock);
+  for (let i = 0; i < BURST_MAX; i++) await checkRateLimit(l, req('/x', '{}'));
+  clock.now += 10_000;
+  const r = await checkRateLimit(l, req('/x', '{}'));
+  assert.equal(r.limited, true);
+  assert.equal(r.unavailable, false);
+  assert.equal(r.layer, 'burst');
+  assert.equal(r.retryAfter, 50);
+});
+
+test('límite: el DO no guarda la IP ni otra cosa que marcas de tiempo, y la alarma lo vacía', async () => {
+  const clock = { now: 5_000_000 };
+  const l = limiters(clock);
+  await checkRateLimit(l, req('/x', '{}'));
+  const [[id, store]] = [...l.sustained.stores.entries()];
+  assert.match(id, /^rl:[0-9a-f]{64}$/);
+  assert.deepEqual([...store.entries()], [['hits', [5_000_000]]]);
+  assert.ok(!JSON.stringify([...store.entries()]).includes('203.0.113.7'));
+  assert.equal(l.sustained.alarms.get(id), 5_000_000 + SUSTAINED_WINDOW_MS + 1000);
+  // Alarma con la ventana ya vacía: no queda nada guardado.
+  const obj = new HwRateLimiter({
+    storage: {
+      get: async (k: string) => store.get(k),
+      put: async (k: string, v: unknown) => void store.set(k, v),
+      deleteAll: async () => store.clear(),
+      setAlarm: async () => {}
+    }
+  });
+  await obj.alarm(5_000_000 + SUSTAINED_WINDOW_MS + 5000);
+  assert.equal(store.size, 0);
+});
+
+// --- Límite: fallo cerrado --------------------------------------------------
+
+test('límite: fallo cerrado si una capa lanza o no está enlazada', async () => {
+  const clock = { now: 1 };
+  const nativeBoom = await checkRateLimit(
+    { native: { limit: async () => { throw new Error('x'); } }, sustained: fakeNamespace(clock) },
+    req('/x', '{}')
+  );
+  assert.equal(nativeBoom.limited, true);
+  assert.equal(nativeBoom.unavailable, true);
+  const doBoom = await checkRateLimit({ native: okLimiter, sustained: fakeNamespace(clock, { fail: true }) }, req('/x', '{}'));
+  assert.equal(doBoom.unavailable, true);
+  assert.equal((await checkRateLimit({ native: undefined, sustained: fakeNamespace(clock) }, req('/x', '{}'))).unavailable, true);
+  assert.equal((await checkRateLimit({ native: okLimiter, sustained: undefined }, req('/x', '{}'))).unavailable, true);
+  // Respuesta del DO que no es la esperada → también cierra.
+  const weird = {
+    idFromName: (n: string) => n,
+    get: () => ({ fetch: async () => new Response('no json', { status: 200 }) })
+  } as unknown as SustainedNamespaceLike;
+  assert.equal((await checkRateLimit({ native: okLimiter, sustained: weird }, req('/x', '{}'))).unavailable, true);
+  const err500 = {
+    idFromName: (n: string) => n,
+    get: () => ({ fetch: async () => new Response('{"limited":false}', { status: 500 }) })
+  } as unknown as SustainedNamespaceLike;
+  assert.equal((await checkRateLimit({ native: okLimiter, sustained: err500 }, req('/x', '{}'))).unavailable, true);
+});
+
+test('worker: 429 con Retry-After y sin llamar a la IA si la capa nativa rechaza', async () => {
   const calls = { n: 0 };
   const env = makeEnv({ limit: async () => ({ success: false }) }, calls);
   const res = await worker.fetch(req('/api/hw/parse', JSON.stringify({ text: 'rtx' })), env);
   assert.equal(res.status, 429);
-  assert.equal(res.headers.get('retry-after'), '60');
+  assert.equal(res.headers.get('retry-after'), String(NATIVE_PERIOD_SECONDS));
   assert.deepEqual(await res.json(), { ok: false, reason: 'rate_limited' });
   assert.equal(calls.n, 0);
+});
+
+test('worker: el tope exacto del DO da 429 con Retry-After tras la ráfaga y no llama a la IA', async () => {
+  const calls = { n: 0 };
+  const clock = { now: 9_000_000 };
+  const env = makeEnv(okLimiter, calls, fakeNamespace(clock));
+  const statuses: number[] = [];
+  let last: Response | undefined;
+  for (let i = 0; i < 9; i++) {
+    last = await worker.fetch(req('/api/hw/explain', JSON.stringify({})), env);
+    statuses.push(last.status);
+    clock.now += 1000;
+  }
+  assert.deepEqual(statuses, [200, 200, 200, 200, 200, 200, 429, 429, 429]);
+  assert.equal(last!.headers.get('retry-after'), '52');
+  assert.deepEqual(await last!.json(), { ok: false, reason: 'rate_limited' });
+});
+
+test('worker: la métrica agregada cuenta cada capa sin IP ni texto', async () => {
+  const logs: string[] = [];
+  const orig = console.log;
+  console.log = (...a: unknown[]) => void logs.push(a.join(' '));
+  try {
+    await worker.fetch(req('/api/hw/parse', JSON.stringify({ text: 'secreto-xyz' })), makeEnv({ limit: async () => ({ success: false }) }, { n: 0 }));
+    await worker.fetch(req('/api/hw/parse', JSON.stringify({ text: 'secreto-xyz' })), makeEnv(okLimiter, { n: 0 }, fakeNamespace({ now: 0 }, { fail: true })));
+  } finally {
+    console.log = orig;
+  }
+  assert.ok(logs.some((l) => l.includes('"metric":"hw_rate_limited"') && l.includes('"native":1')));
+  assert.ok(logs.some((l) => l.includes('"metric":"hw_limiter_unavailable"')));
+  assert.ok(!logs.join('\n').includes('secreto') && !logs.join('\n').includes('203.0.113'));
 });
 
 test('worker: si el limitador falla → 503 genérico y la IA no se llama', async () => {
@@ -97,8 +306,15 @@ test('worker: si el limitador falla → 503 genérico y la IA no se llama', asyn
   const env = makeEnv({ limit: async () => { throw new Error('secreto interno'); } }, calls);
   const res = await worker.fetch(req('/api/hw/explain', JSON.stringify({})), env);
   assert.equal(res.status, 503);
+  assert.equal(res.headers.get('retry-after'), '60');
   const text = await res.text();
   assert.ok(!text.includes('secreto'));
+  assert.equal(calls.n, 0);
+  // También si el que falla es el Durable Object.
+  const env2 = makeEnv(okLimiter, calls, fakeNamespace({ now: 0 }, { fail: true }));
+  const res2 = await worker.fetch(req('/api/hw/explain', JSON.stringify({})), env2);
+  assert.equal(res2.status, 503);
+  assert.ok(!(await res2.text()).includes('secreto'));
   assert.equal(calls.n, 0);
 });
 

@@ -58,18 +58,31 @@
     }
   ],
 
-  // Limite de peticiones por IP de /api/hw/* (limite nativo, atomico).
-  // 3 peticiones por 60 s por IP hasheada: equivale al ritmo sostenido de las
-  // 30 por 10 min anteriores (los periodos validos son 10 o 60 s). Ver
-  // worker/ratelimit.ts y docs/seguridad-aplicada.md. namespace_id es un entero
-  // propio de la cuenta: no reutilizar en otros Workers/repos.
+  // Limite de peticiones por IP hasheada de /api/hw/*, en DOS capas
+  // (detalle y cifras en worker/ratelimit.ts y docs/seguridad-aplicada.md):
+  //
+  // 1) HW_LIMITER, limite NATIVO: freno barato de rafagas, 10 por 10 s. Es
+  //    aproximado por diseno (medido en produccion el 2026-12-02: con 3/60 s
+  //    pasaban 55 de 60), asi que NO es el tope. namespace_id es un entero
+  //    propio de la cuenta: no reutilizar en otros Workers/repos.
   "ratelimits": [
     {
       "name": "HW_LIMITER",
       "namespace_id": "720417",
-      "simple": { "limit": 3, "period": 60 }
+      "simple": { "limit": 10, "period": 10 }
     }
   ],
+
+  // 2) HW_RATE_LIMITER, Durable Object con ventana deslizante exacta: 6 por 60 s
+  //    y 30 por 10 min por IP hasheada. Un objeto por clave; se vacia solo con
+  //    una alarma. `wrangler deploy` aplica la migracion sin pasos manuales.
+  //    Clase SQLite (new_sqlite_classes): es la recomendada y la unica que
+  //    admite el plan gratuito. NO renombrar ni borrar la clase sin una
+  //    migracion nueva (renamed_classes / deleted_classes).
+  "durable_objects": {
+    "bindings": [{ "name": "HW_RATE_LIMITER", "class_name": "HwRateLimiter" }]
+  },
+  "migrations": [{ "tag": "v1-hw-rate-limiter", "new_sqlite_classes": ["HwRateLimiter"] }],
 
   "observability": {
     "enabled": true
